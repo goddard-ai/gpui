@@ -29,22 +29,41 @@ impl Clone for KeyBinding {
 }
 
 impl KeyBinding {
-    /// Constructs a static keybinding with explicit modifiers. Panics on parse error.
+    /// Constructs a native keybinding with target-specific modifiers. Panics on parse error.
     ///
-    /// Use [`Self::load`] for dynamic input or to resolve `secondary-` using the host OS.
-    pub fn new<A: Action>(keystrokes: &'static str, action: A, context: Option<&str>) -> Self {
+    /// Use [`Self::load`] for runtime host keyboard mappings.
+    pub fn new<A: Action>(keystrokes: &str, action: A, context: Option<&str>) -> Self {
         let context_predicate =
             context.map(|context| KeyBindingContextPredicate::parse(context).unwrap().into());
-        Self::load_internal(
+        Self::load_native(
             keystrokes,
             Box::new(action),
             context_predicate,
             false,
             None,
             &DummyKeyboardMapper,
-            Keystroke::parse,
         )
         .unwrap()
+    }
+
+    /// Resolve secondary shortcuts for the native target without an application.
+    pub fn load_native(
+        keystrokes: &str,
+        action: Box<dyn Action>,
+        context_predicate: Option<Rc<KeyBindingContextPredicate>>,
+        use_key_equivalents: bool,
+        action_input: Option<SharedString>,
+        mapper: &dyn PlatformKeyboardMapper,
+    ) -> std::result::Result<Self, InvalidKeystrokeError> {
+        Self::load_internal(
+            keystrokes,
+            action,
+            context_predicate,
+            use_key_equivalents,
+            action_input,
+            mapper,
+            Keystroke::parse_native,
+        )
     }
 
     /// Load a keybinding from the given raw data.

@@ -1315,12 +1315,11 @@ mod tests {
         SystemNotificationResponse, TestAppContext,
     };
     use std::cell::{Cell, RefCell};
-    use std::mem::DropGuard;
     use std::path::PathBuf;
     use std::rc::Rc;
 
     fn expect_shutdown(app: &App, check_cleanup: impl Fn() + 'static) {
-        let completed = Rc::new(DropGuard::new(Cell::new(false), |completed| {
+        let completed = Rc::new(scopeguard::guard(Cell::new(false), |completed| {
             assert!(
                 completed.get() || std::thread::panicking(),
                 "quit future was not polled"

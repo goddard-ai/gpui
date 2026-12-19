@@ -2195,6 +2195,7 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "schemars",
+ "scopeguard",
  "seahash",
  "serde",
  "serde_json",

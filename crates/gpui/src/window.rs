@@ -804,6 +804,8 @@ pub(crate) struct Frame {
     mouse_listeners: Vec<Option<AnyMouseListener>>,
     dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
+    /// First paint operation that belongs on the GPUI overlay surface.
+    pub(crate) overlay_scene_start: usize,
     pub(crate) hitboxes: Vec<Hitbox>,
     deferred_hitbox_range: Range<usize>,
     deferred_hitbox_order: Vec<Range<usize>>,
@@ -921,6 +923,7 @@ impl Frame {
             mouse_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
+            overlay_scene_start: 0,
             hitboxes: Vec::new(),
             deferred_hitbox_range: 0..0,
             deferred_hitbox_order: Vec::new(),
@@ -952,6 +955,7 @@ impl Frame {
         self.mouse_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
+        self.overlay_scene_start = 0;
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
@@ -2935,6 +2939,30 @@ impl Window {
         self.handle
     }
 
+    /// Enables an experimental transparent GPUI scene plane above native child
+    /// views hosted by this window.
+    ///
+    /// The root scene remains on the primary surface. Deferred elements and
+    /// window-level overlays are rendered on the transparent plane.
+    pub fn enable_scene_overlay(&self) -> anyhow::Result<()> {
+        self.platform_window.enable_scene_overlay()
+    }
+
+    /// Creates a native surface slot between the root scene and GPUI's
+    /// deferred/window-level overlay scene.
+    pub fn create_native_surface(&self) -> anyhow::Result<Rc<dyn crate::PlatformNativeSurface>> {
+        self.platform_window.create_native_surface()
+    }
+
+    /// Enables recognition of three-finger horizontal trackpad swipes, which
+    /// are delivered as `MouseButton::Navigate` mouse-down events.
+    ///
+    /// macOS only; a no-op elsewhere.
+    pub fn set_trackpad_navigation_swipe_enabled(&self, enabled: bool) {
+        self.platform_window
+            .set_trackpad_navigation_swipe_enabled(enabled)
+    }
+
     /// Mark the window as dirty, scheduling it to be redrawn on the next frame.
     pub fn refresh(&mut self) {
         if self.invalidator.not_drawing() {
@@ -4255,7 +4283,10 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        self.platform_window.draw(&self.rendered_frame.scene);
+        self.platform_window.draw_layered(
+            &self.rendered_frame.scene,
+            self.rendered_frame.overlay_scene_start,
+        );
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4400,6 +4431,12 @@ impl Window {
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector(inspector_element, cx);
+
+        // Native surfaces are composited after the root scene and before all
+        // deferred/window-level overlays. Platform backends with layered scene
+        // support use this boundary to render the remainder on a transparent
+        // surface above native children such as WebViews.
+        self.next_frame.overlay_scene_start = self.next_frame.scene.len();
 
         self.paint_deferred_draws(order, cx);
 

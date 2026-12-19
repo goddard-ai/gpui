@@ -66,6 +66,7 @@ hot-reload = [
 path = "src/gpui.rs"
 
 [dependencies]
+scopeguard = "1"
 accesskit.workspace = true
 anyhow.workspace = true
 async-task.workspace = true

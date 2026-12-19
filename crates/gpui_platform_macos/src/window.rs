@@ -11,11 +11,11 @@ use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
-    WindowVisibility, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
+    WindowParams, WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -181,6 +181,22 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(scrollWheel:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(touchesBeganWithEvent:),
+                touches_began as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(touchesMovedWithEvent:),
+                touches_moved as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(touchesEndedWithEvent:),
+                touches_ended as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(touchesCancelledWithEvent:),
+                touches_cancelled as extern "C" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
                 sel!(swipeWithEvent:),
@@ -662,6 +678,7 @@ enum FrameSource {
 }
 
 struct MacWindowState {
+    trackpad_swipe: TrackpadSwipeGesture,
     handle: AnyWindowHandle,
     foreground_executor: ForegroundExecutor,
     native_window: *mut AnyObject,
@@ -1206,6 +1223,7 @@ impl MacWindow {
                     foreground_executor,
                     native_window,
                     native_view: native_view_ptr,
+                    trackpad_swipe: TrackpadSwipeGesture::default(),
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
                     cursor_style: CursorStyle::Arrow,
@@ -1863,6 +1881,17 @@ impl PlatformWindow for MacWindow {
         let mut state = self.0.lock();
         state.traffic_light_position = Some(position);
         state.move_traffic_light();
+    }
+
+    fn set_trackpad_navigation_swipe_enabled(&self, enabled: bool) {
+        let mut state = self.0.lock();
+        state.trackpad_swipe.enabled = enabled;
+        state.trackpad_swipe.reset();
+        // SAFETY: The window retains its NSView throughout this call.
+        unsafe {
+            let mask = if enabled { TOUCH_TYPE_MASK_INDIRECT } else { 0 };
+            let () = msg_send![state.native_view.as_ref(), setAllowedTouchTypes: mask];
+        }
     }
 
     fn scale_factor(&self) -> f32 {
@@ -4677,5 +4706,398 @@ mod tests {
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
         }
+    }
+}
+
+// NSTouchPhase: Began | Moved | Stationary are the phases in which a finger is
+// still on the pad.
+const TOUCH_PHASE_BEGAN: NSUInteger = 1 << 0;
+const TOUCH_PHASE_TOUCHING: NSUInteger = 0b0111;
+const TOUCH_PHASE_ENDED: NSUInteger = 1 << 3;
+const TOUCH_PHASE_CANCELLED: NSUInteger = 1 << 4;
+// NSTouchTypeMask::NSTouchTypeMaskIndirect — trackpad (and Magic Mouse)
+// touches, as opposed to direct touchscreen touches. The mask bits are
+// 1 << NSTouchType, and NSTouchTypeIndirect is 1.
+const TOUCH_TYPE_MASK_INDIRECT: NSUInteger = 1 << 1;
+
+// Net horizontal travel of the three-touch centroid, in trackpad device units
+// (roughly millimeters), required before a swipe is reported.
+const TRACKPAD_SWIPE_THRESHOLD: f64 = 20.0;
+// Horizontal travel must dominate vertical by this factor for a swipe to
+// count, so a slightly angled swipe still qualifies.
+const TRACKPAD_SWIPE_DOMINANCE: f64 = 1.5;
+// Retain travel through brief resting-touch transitions, but not through a
+// separate two-finger scroll followed by another finger landing.
+const TRACKPAD_SWIPE_INTERRUPTION_TIMEOUT: f64 = 0.15;
+/// Recognizes a three-finger horizontal swipe on a trackpad from the raw
+/// `NSTouch` stream, so it works regardless of the "Swipe between pages"
+/// system setting. macOS still owns the gesture when "Swipe between
+/// full-screen apps" uses three fingers: the touch stream then goes silent
+/// mid-sequence without Ended or Cancelled events. A fresh set of Began
+/// touches therefore re-arms the state without requiring an all-fingers-up
+/// event; a single finger resuming from rest must not reset the gesture.
+struct TrackpadSwipeGesture {
+    enabled: bool,
+    /// Centroid of the touching fingers at the previous event, in device
+    /// units. `None` whenever the touching count is not three, so the delta
+    /// is re-anchored rather than jumping when a finger lifts or lands.
+    last_centroid: Option<NSPoint>,
+    /// Net centroid travel accumulated over this sequence.
+    translation: NSPoint,
+    fired: bool,
+    cancelled: bool,
+    interrupted_at: Option<f64>,
+}
+
+struct TrackpadTouchSample {
+    /// Includes Ended touches so their final motion can complete the swipe.
+    centroid: Option<NSPoint>,
+    touching: NSUInteger,
+    began: NSUInteger,
+    ended: NSUInteger,
+    cancelled: bool,
+    timestamp: f64,
+}
+
+impl Default for TrackpadSwipeGesture {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            last_centroid: None,
+            translation: NSPoint::new(0.0, 0.0),
+            fired: false,
+            cancelled: false,
+            interrupted_at: None,
+        }
+    }
+}
+
+impl TrackpadSwipeGesture {
+    fn reset(&mut self) {
+        self.last_centroid = None;
+        self.translation = NSPoint::new(0.0, 0.0);
+        self.fired = false;
+        self.cancelled = false;
+        self.interrupted_at = None;
+    }
+
+    fn update(&mut self, sample: TrackpadTouchSample) -> Option<NavigationDirection> {
+        if !self.enabled {
+            return None;
+        }
+        if sample.began > 0 && sample.began == sample.touching {
+            self.reset();
+        }
+        if sample.cancelled || sample.touching + sample.ended > 3 {
+            self.cancelled = true;
+        }
+        if self.cancelled || self.fired {
+            return None;
+        }
+
+        if self.interrupted_at.is_some_and(|timestamp| {
+            sample.timestamp - timestamp > TRACKPAD_SWIPE_INTERRUPTION_TIMEOUT
+        }) {
+            self.translation = NSPoint::new(0.0, 0.0);
+            self.last_centroid = None;
+        }
+        // A newly active finger can change the centroid without any travel.
+        // Re-anchor without losing the motion preceding a brief interruption.
+        if sample.began > 0 {
+            self.last_centroid = None;
+        }
+        let Some(centroid) = sample.centroid else {
+            self.last_centroid = None;
+            self.interrupted_at.get_or_insert(sample.timestamp);
+            return None;
+        };
+        let last_centroid = self.last_centroid.replace(centroid);
+        if sample.touching < 3 {
+            self.last_centroid = None;
+            self.interrupted_at.get_or_insert(sample.timestamp);
+        } else {
+            self.interrupted_at = None;
+        }
+        let last_centroid = last_centroid?;
+        self.translation.x += centroid.x - last_centroid.x;
+        self.translation.y += centroid.y - last_centroid.y;
+
+        if self.translation.x.abs() < TRACKPAD_SWIPE_THRESHOLD
+            || self.translation.x.abs() < TRACKPAD_SWIPE_DOMINANCE * self.translation.y.abs()
+        {
+            return None;
+        }
+        self.fired = true;
+        // Discrete swipes follow the system's page-navigation convention:
+        // leftward finger travel goes Back, independently of natural scrolling.
+        Some(if self.translation.x < 0.0 {
+            NavigationDirection::Back
+        } else {
+            NavigationDirection::Forward
+        })
+    }
+}
+extern "C" fn touches_began(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
+    if !handle_touch_event(this, native_event) {
+        unsafe { msg_send![super(this, class!(NSView)), touchesBeganWithEvent: native_event] }
+    }
+}
+
+extern "C" fn touches_moved(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
+    if !handle_touch_event(this, native_event) {
+        unsafe { msg_send![super(this, class!(NSView)), touchesMovedWithEvent: native_event] }
+    }
+}
+
+extern "C" fn touches_ended(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
+    if !handle_touch_event(this, native_event) {
+        unsafe { msg_send![super(this, class!(NSView)), touchesEndedWithEvent: native_event] }
+    }
+}
+
+extern "C" fn touches_cancelled(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
+    if !handle_touch_event(this, native_event) {
+        unsafe { msg_send![super(this, class!(NSView)), touchesCancelledWithEvent: native_event] }
+    }
+}
+
+/// Tracks the touch stream for the three-finger navigation swipe. Returns
+/// whether the event was consumed: touches are claimed whenever recognition
+/// is enabled so a sequence in flight keeps arriving here instead of bubbling
+/// up the responder chain.
+fn handle_touch_event(this: &AnyObject, native_event: *mut AnyObject) -> bool {
+    // SAFETY: These handlers are installed only on GPUI views holding a live
+    // window state. AppKit owns the event and its touches during the callback.
+    unsafe {
+        let window_state = get_window_state(this);
+        if native_event.is_null() {
+            return false;
+        }
+        let mut lock = window_state.lock();
+        if !lock.trackpad_swipe.enabled {
+            return false;
+        }
+
+        let this = this as *const AnyObject;
+        let began: *mut AnyObject =
+            msg_send![native_event, touchesMatchingPhase: TOUCH_PHASE_BEGAN, inView: this];
+        let began_count: NSUInteger = msg_send![began, count];
+        let touching: *mut AnyObject =
+            msg_send![native_event, touchesMatchingPhase: TOUCH_PHASE_TOUCHING, inView: this];
+        let touching_count: NSUInteger = msg_send![touching, count];
+        let ended: *mut AnyObject =
+            msg_send![native_event, touchesMatchingPhase: TOUCH_PHASE_ENDED, inView: this];
+        let ended_count: NSUInteger = msg_send![ended, count];
+        let cancelled: *mut AnyObject =
+            msg_send![native_event, touchesMatchingPhase: TOUCH_PHASE_CANCELLED, inView: this];
+        let cancelled_count: NSUInteger = msg_send![cancelled, count];
+        let centroid = if touching_count + ended_count == 3 && cancelled_count == 0 {
+            let phases = TOUCH_PHASE_TOUCHING | TOUCH_PHASE_ENDED;
+            let tracking: *mut AnyObject =
+                msg_send![native_event, touchesMatchingPhase: phases, inView: this];
+            let touches: *mut AnyObject = msg_send![tracking, allObjects];
+            let count: NSUInteger = msg_send![touches, count];
+            if count != 3 {
+                return true;
+            }
+            let mut centroid = NSPoint::new(0.0, 0.0);
+            for index in 0..3_usize {
+                let touch: *mut AnyObject = msg_send![touches, objectAtIndex: index];
+                let position: NSPoint = msg_send![touch, normalizedPosition];
+                let device_size: NSSize = msg_send![touch, deviceSize];
+                centroid.x += position.x * device_size.width;
+                centroid.y += position.y * device_size.height;
+            }
+            centroid.x /= 3.0;
+            centroid.y /= 3.0;
+            Some(centroid)
+        } else {
+            None
+        };
+        let Some(direction) = lock.trackpad_swipe.update(TrackpadTouchSample {
+            centroid,
+            touching: touching_count,
+            began: began_count,
+            ended: ended_count,
+            cancelled: cancelled_count > 0,
+            timestamp: msg_send![native_event, timestamp],
+        }) else {
+            return true;
+        };
+        let window_height = lock.content_size().height;
+        // Touch events do not guarantee a window location. Navigation is
+        // dispatched through mouse hit testing, so use the actual pointer.
+        let position = lock.native_window().mouseLocationOutsideOfEventStream();
+        let event = PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Navigate(direction),
+            position: convert_mouse_position(position, window_height),
+            modifiers: crate::events::read_modifiers(
+                &*native_event.cast::<objc2_app_kit::NSEvent>(),
+            ),
+            click_count: 1,
+            first_mouse: false,
+        });
+
+        if let Some(mut callback) = lock.event_callback.take() {
+            drop(lock);
+            callback(event);
+            window_state.lock().event_callback = Some(callback);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod swipe_tests {
+    use super::*;
+    fn touch_sample(
+        timestamp: f64,
+        touching: NSUInteger,
+        began: NSUInteger,
+        ended: NSUInteger,
+        position: [f64; 2],
+    ) -> TrackpadTouchSample {
+        TrackpadTouchSample {
+            centroid: (touching + ended == 3).then(|| NSPoint::new(position[0], position[1])),
+            touching,
+            began,
+            ended,
+            cancelled: false,
+            timestamp,
+        }
+    }
+
+    #[test]
+    fn trackpad_swipe_counts_final_motion_when_one_or_all_fingers_lift() {
+        for ended in [1, 3] {
+            let mut gesture = TrackpadSwipeGesture {
+                enabled: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                gesture.update(touch_sample(0.0, 3, 3, 0, [60.0, 0.0])),
+                None
+            );
+            assert_eq!(
+                gesture.update(touch_sample(0.02, 3, 0, 0, [42.0, 0.0])),
+                None
+            );
+            assert_eq!(
+                gesture.update(touch_sample(0.03, 3 - ended, 0, ended, [35.0, 0.0])),
+                Some(NavigationDirection::Back)
+            );
+        }
+    }
+
+    #[test]
+    fn trackpad_swipe_preserves_brief_interruptions_without_centroid_jumps_or_repeats() {
+        let mut gesture = TrackpadSwipeGesture {
+            enabled: true,
+            ..Default::default()
+        };
+        for sample in [
+            touch_sample(0.0, 3, 3, 0, [60.0, 0.0]),
+            touch_sample(0.02, 3, 0, 0, [45.0, 0.0]),
+            touch_sample(0.03, 2, 0, 1, [45.0, 0.0]),
+            touch_sample(0.04, 2, 0, 0, [44.0, 0.0]),
+            // A different centroid on resumption must not count as travel.
+            touch_sample(0.05, 3, 1, 0, [80.0, 0.0]),
+        ] {
+            assert_eq!(gesture.update(sample), None);
+        }
+        assert_eq!(
+            gesture.update(touch_sample(0.07, 3, 0, 0, [67.0, 0.0])),
+            Some(NavigationDirection::Back)
+        );
+        for sample in [
+            touch_sample(0.08, 2, 0, 1, [67.0, 0.0]),
+            touch_sample(0.09, 3, 1, 0, [67.0, 0.0]),
+            touch_sample(0.10, 3, 0, 0, [40.0, 0.0]),
+        ] {
+            assert_eq!(gesture.update(sample), None);
+        }
+    }
+
+    #[test]
+    fn trackpad_swipe_does_not_carry_travel_across_a_long_interruption() {
+        let mut gesture = TrackpadSwipeGesture {
+            enabled: true,
+            ..Default::default()
+        };
+        for sample in [
+            touch_sample(0.0, 3, 3, 0, [60.0, 0.0]),
+            touch_sample(0.02, 3, 0, 0, [45.0, 0.0]),
+            touch_sample(0.03, 2, 0, 1, [45.0, 0.0]),
+            touch_sample(0.50, 3, 1, 0, [40.0, 0.0]),
+            touch_sample(0.52, 3, 0, 0, [30.0, 0.0]),
+        ] {
+            assert_eq!(gesture.update(sample), None);
+        }
+    }
+
+    #[test]
+    fn trackpad_swipe_rejects_scrolling_short_and_vertical_motion() {
+        for (touching, position) in [(2, [30.0, 0.0]), (3, [15.0, 0.0]), (3, [25.0, 30.0])] {
+            let mut gesture = TrackpadSwipeGesture {
+                enabled: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                gesture.update(touch_sample(0.0, touching, touching, 0, [0.0, 0.0])),
+                None
+            );
+            assert_eq!(
+                gesture.update(touch_sample(0.02, touching, 0, 0, position)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn trackpad_swipe_cancellation_and_extra_fingers_block_the_sequence() {
+        for cancelled in [false, true] {
+            let mut gesture = TrackpadSwipeGesture {
+                enabled: true,
+                ..Default::default()
+            };
+            assert_eq!(gesture.update(touch_sample(0.0, 3, 3, 0, [0.0, 0.0])), None);
+            let mut interruption = touch_sample(0.02, 4, 1, 0, [25.0, 0.0]);
+            if cancelled {
+                interruption = touch_sample(0.02, 3, 0, 0, [25.0, 0.0]);
+                interruption.cancelled = true;
+            }
+            assert_eq!(gesture.update(interruption), None);
+            assert_eq!(
+                gesture.update(touch_sample(0.03, 3, 0, 0, [50.0, 0.0])),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn trackpad_swipe_rearms_after_a_missing_end_and_respects_disabling() {
+        let mut gesture = TrackpadSwipeGesture {
+            enabled: true,
+            ..Default::default()
+        };
+        for timestamp in [0.0, 1.0] {
+            for touching in 1..=3 {
+                assert_eq!(
+                    gesture.update(touch_sample(timestamp, touching, 1, 0, [0.0, 0.0])),
+                    None
+                );
+            }
+            assert_eq!(
+                gesture.update(touch_sample(timestamp + 0.02, 3, 0, 0, [25.0, 0.0])),
+                Some(NavigationDirection::Forward)
+            );
+        }
+        gesture.enabled = false;
+        gesture.reset();
+        assert_eq!(gesture.update(touch_sample(2.0, 3, 3, 0, [0.0, 0.0])), None);
+        assert_eq!(
+            gesture.update(touch_sample(2.02, 3, 0, 0, [25.0, 0.0])),
+            None
+        );
     }
 }

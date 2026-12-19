@@ -113,6 +113,38 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn draw_layered(
+        &mut self,
+        _scene: &Scene,
+        _start: usize,
+        _background: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.draw_layered(_scene, _start, _background),
+            #[cfg(test)]
+            Self::Unrendered => Ok(()),
+        }
+    }
+
+    pub(crate) fn enable_scene_overlay(&mut self) -> Result<()> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.enable_scene_overlay(),
+            #[cfg(test)]
+            Self::Unrendered => anyhow::bail!("native surfaces need a renderer"),
+        }
+    }
+    pub(crate) fn create_native_surface(
+        &mut self,
+    ) -> Result<std::rc::Rc<dyn gpui::PlatformNativeSurface>> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.create_native_surface(),
+            #[cfg(test)]
+            Self::Unrendered => anyhow::bail!("native surfaces need a renderer"),
+        }
+    }
     #[cfg(feature = "test-support")]
     pub(crate) fn render_to_image(
         &mut self,

@@ -112,6 +112,18 @@ impl Keystroke {
         target.inner.modifiers == self.modifiers && target.inner.key == self.key
     }
 
+    /// Parses a native desktop shortcut before an App is available.
+    pub fn parse_native(source: &str) -> std::result::Result<Self, InvalidKeystrokeError> {
+        let os = if cfg!(target_os = "macos") {
+            OperatingSystem::Mac
+        } else if cfg!(target_os = "windows") {
+            OperatingSystem::Windows
+        } else {
+            OperatingSystem::Linux
+        };
+        Self::parse_with_os(source, os)
+    }
+
     /// Parses a static keystroke with explicit, platform-independent modifiers.
     ///
     /// Syntax: `[ctrl-][alt-][shift-][cmd-][fn-]key[->key_char]`.

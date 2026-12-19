@@ -1,0 +1,1 @@
+gpui: The desktop fork supports per-item list height estimates, native shortcut parsing, smoothed corners, optional three-finger navigation on macOS and DirectComposition surfaces below deferred controls on Windows.
