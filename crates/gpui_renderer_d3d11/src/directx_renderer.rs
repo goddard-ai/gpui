@@ -1355,12 +1355,8 @@ impl PlatformNativeSurface for DirectCompositionPortal {
         Ok(())
     }
 
-    fn platform_handle(&self) -> Box<dyn std::any::Any> {
-        Box::new(
-            self.visual
-                .cast::<windows::core::IUnknown>()
-                .expect("IDCompositionVisual must implement IUnknown"),
-        )
+    fn platform_handle(&self) -> windows::core::Result<windows::core::IUnknown> {
+        self.visual.cast()
     }
 }
 

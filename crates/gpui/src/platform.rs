@@ -4084,5 +4084,6 @@ pub trait PlatformNativeSurface {
     fn set_visible(&self, visible: bool) -> Result<()>;
     /// Returns the platform attachment object, such as an
     /// `IDCompositionVisual` on Windows.
-    fn platform_handle(&self) -> Box<dyn std::any::Any>;
+    #[cfg(target_os = "windows")]
+    fn platform_handle(&self) -> windows::core::Result<windows::core::IUnknown>;
 }
