@@ -648,15 +648,13 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
     alpha = blurred_rounded_rect(input.position.xy - center, blur);
   }
 
-  float element_distance =
-        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
   if (shadow.inset != 0u) {
     // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
+    float element_distance =
+        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
     alpha *= saturate(0.5 - element_distance);
-  } else {
-    alpha *= saturate(element_distance + 0.5);
   }
 
   return input.color * float4(1., 1., 1., alpha);
