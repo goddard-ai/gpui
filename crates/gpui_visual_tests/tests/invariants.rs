@@ -247,3 +247,74 @@ fn report(mismatches: Vec<Mismatch>) -> Result<()> {
         .collect();
     anyhow::bail!("{} images differ:\n{}", mismatches.len(), lines.join("\n"))
 }
+
+#[test]
+fn drop_shadow_extends_beyond_surface() -> Result<()> {
+    use gpui::{
+        AppContext, BoxShadow, Context, IntoElement, Render, Styled, Window, black, div, size,
+        white,
+    };
+
+    struct ShadowRow;
+
+    impl Render for ShadowRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let shadow = BoxShadow::new(px(0.), px(0.), black());
+            let blurred = shadow.clone().blur_radius(px(4.));
+            let cases = [
+                vec![],
+                vec![blurred.clone()],
+                vec![shadow.spread_radius(px(4.))],
+                vec![blurred.inset()],
+            ];
+            use gpui::ParentElement;
+            div().size_full().flex().bg(white()).children(
+                cases.map(|shadows| div().m(px(16.)).size(px(32.)).bg(white()).shadow(shadows)),
+            )
+        }
+    }
+
+    let scene = SceneSpec::new(
+        "shadow_coverage",
+        "Control, blurred, spread and inset shadows on white.",
+        size(px(256.), px(64.)),
+        |_, _, cx| cx.new(|_| ShadowRow).into(),
+    );
+    let mut renderer = SceneRenderer::new()?;
+    for scale in [1., 2.] {
+        let variant = Variant {
+            scale: ScaleFactor(scale),
+            backdrop: Backdrop::Light,
+        };
+        let frames = renderer.render(&scene, variant)?;
+        let image = &frames[0].image;
+        // Average a strip across the top edge, clear of corners and antialiasing.
+        let brightness = |column: u32, y: u32| {
+            let factor = scale as u32;
+            let start = (64 * column + 28) * factor;
+            let width = 8 * factor;
+            (start..start + width)
+                .map(|x| u32::from(image.get_pixel(x, y * factor)[0]))
+                .sum::<u32>()
+                / width
+        };
+        let background = brightness(0, 14);
+        assert!(
+            brightness(1, 14) + 10 < brightness(1, 9),
+            "blur must fade at {scale}x"
+        );
+        assert!(
+            brightness(2, 14) + 10 < background,
+            "spread must extend outside at {scale}x"
+        );
+        assert!(
+            brightness(3, 14).abs_diff(background) <= 2,
+            "inset leaked at {scale}x"
+        );
+        assert!(
+            brightness(3, 17) + 10 < background,
+            "missing inset at {scale}x"
+        );
+    }
+    Ok(())
+}
