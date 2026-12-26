@@ -261,6 +261,19 @@ impl Application {
         ))
     }
 
+    /// Builds an app whose text system adjusts the weights of the given font families.
+    pub fn with_platform_and_font_weight_offsets(
+        platform: Rc<dyn Platform>,
+        font_weight_offsets: impl IntoIterator<Item = (SharedString, f32)>,
+    ) -> Self {
+        Self(App::new_app_with_font_weight_offsets(
+            platform,
+            Arc::new(()),
+            Arc::new(NullHttpClient),
+            font_weight_offsets,
+        ))
+    }
+
     /// Builds an app with accessibility (AccessKit) integration forcibly
     /// disabled.
     ///
@@ -1101,6 +1114,15 @@ impl App {
         asset_source: Arc<dyn AssetSource>,
         http_client: Arc<dyn HttpClient>,
     ) -> Rc<AppCell> {
+        Self::new_app_with_font_weight_offsets(platform, asset_source, http_client, [])
+    }
+
+    fn new_app_with_font_weight_offsets(
+        platform: Rc<dyn Platform>,
+        asset_source: Arc<dyn AssetSource>,
+        http_client: Arc<dyn HttpClient>,
+        font_weight_offsets: impl IntoIterator<Item = (SharedString, f32)>,
+    ) -> Rc<AppCell> {
         let foreground_executor = platform.foreground_executor();
         let background_executor = foreground_executor.background_executor();
         assert!(
@@ -1112,7 +1134,9 @@ impl App {
             crate::profiler::journal::install_foreground_journal(&background_executor);
         let synced_animation_epoch = background_executor.now();
 
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let text_system = Arc::new(
+            TextSystem::new(platform.text_system()).with_font_weight_offsets(font_weight_offsets),
+        );
         let entities = EntityMap::new();
         let keyboard_layout = platform.keyboard_layout();
         let keyboard_mapper = keyboard_layout.mapper();

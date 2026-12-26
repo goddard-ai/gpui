@@ -160,8 +160,16 @@ impl WeightAxis {
 
     /// Return the new axis position only if the requested weight changes the face.
     pub(crate) fn at_weight(self, weight: FontWeight) -> Option<Self> {
-        let current = f64::from(weight.0).clamp(self.min, self.max);
-        (weight.0.is_finite() && current != self.current).then_some(Self { current, ..self })
+        self.at_coordinate(f64::from(weight.0))
+    }
+
+    pub(crate) fn offset(self, offset: f32) -> Option<Self> {
+        self.at_coordinate(self.current + f64::from(offset))
+    }
+
+    fn at_coordinate(self, coordinate: f64) -> Option<Self> {
+        let current = coordinate.clamp(self.min, self.max);
+        (coordinate.is_finite() && current != self.current).then_some(Self { current, ..self })
     }
 
     pub(crate) fn apply(self, font: &FontKitFont) -> FontKitFont {

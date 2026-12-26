@@ -300,6 +300,7 @@ impl Drop for MissingGlyphReceiver {
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
+    font_weight_offsets: FxHashMap<SharedString, f32>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
@@ -326,6 +327,7 @@ impl TextSystem {
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
             font_ids_by_font: RwLock::default(),
+            font_weight_offsets: FxHashMap::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
@@ -351,6 +353,17 @@ impl TextSystem {
                 receiver,
             })),
         }
+    }
+
+    pub(crate) fn with_font_weight_offsets(
+        mut self,
+        offsets: impl IntoIterator<Item = (SharedString, f32)>,
+    ) -> Self {
+        self.font_weight_offsets = offsets
+            .into_iter()
+            .filter(|(_, offset)| offset.is_finite() && *offset != 0.0)
+            .collect();
+        self
     }
 
     /// Get sorted, unique font family names available to the platform text system.
@@ -692,7 +705,13 @@ impl TextSystem {
         if let Some(cached) = ids.get(font) {
             return cached.clone();
         }
-        let cached = match self.platform_text_system.font_id(font) {
+        let result = match self.font_weight_offsets.get(&font.family) {
+            Some(&offset) => self
+                .platform_text_system
+                .font_id_with_weight_offset(font, offset),
+            None => self.platform_text_system.font_id(font),
+        };
+        let cached = match result {
             Ok(id) => CachedFont::Direct(id),
             Err(error) => CachedFont::Missing(Arc::new(error)),
         };

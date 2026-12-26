@@ -1741,6 +1741,13 @@ pub trait PlatformTextSystem: Send + Sync {
     fn all_font_names(&self) -> Vec<String>;
     /// Get the font ID for a font descriptor.
     fn font_id(&self, descriptor: &Font) -> Result<FontId>;
+    /// Resolves a font with a weight adjustment. Backends may offset from the
+    /// chosen face's native axis coordinate when it differs from its CSS weight.
+    fn font_id_with_weight_offset(&self, descriptor: &Font, offset: f32) -> Result<FontId> {
+        let mut font = descriptor.clone();
+        font.weight.0 = (font.weight.0 + offset).clamp(1.0, 1000.0);
+        self.font_id(&font)
+    }
     /// Returns the platform's preferred name for a generic family, if available.
     fn generic_font_family(&self, _family: GenericFontFamily) -> Option<SharedString> {
         None

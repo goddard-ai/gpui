@@ -276,6 +276,27 @@ impl PlatformTextSystem for AppleTextSystem {
         }
     }
 
+    fn font_id_with_weight_offset(&self, font: &Font, offset: f32) -> Result<FontId> {
+        if font.family != ".SystemUIFont" {
+            let mut font = font.clone();
+            font.weight.0 = (font.weight.0 + offset).clamp(1.0, 1000.0);
+            return self.font_id(&font);
+        }
+
+        // SF's named faces do not always match the numeric CSS weights.
+        // Offset the selected face's native axis coordinate to keep the
+        // existing differences between weights and retain its other axes.
+        let font_id = self.font_id(font)?;
+        let mut state = self.0.write();
+        let native_font = state.fonts[font_id.0].font.native_font();
+        Ok(
+            match WeightAxis::of(&native_font).and_then(|axis| axis.offset(offset)) {
+                Some(axis) => state.instance_for_axis(font_id, axis),
+                None => font_id,
+            },
+        )
+    }
+
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         font_kit_metrics_to_metrics(self.0.read().fonts[font_id.0].font.metrics())
     }
@@ -549,6 +570,10 @@ impl AppleTextSystemState {
         else {
             return font_id;
         };
+        self.instance_for_axis(font_id, axis)
+    }
+
+    fn instance_for_axis(&mut self, font_id: FontId, axis: WeightAxis) -> FontId {
         *self
             .variations
             .entry((font_id, axis.current.to_bits()))
@@ -1157,6 +1182,38 @@ mod tests {
         assert_eq!(fonts.glyph_for_char(primary, 'y'), None);
         assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
         assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_font_weight_offset_resolves_an_intermediate_face() {
+        let fonts = AppleTextSystem::new();
+        let mut system_font = font(".SystemUIFont");
+        for weight in [FontWeight::NORMAL, FontWeight::MEDIUM, FontWeight::BOLD] {
+            system_font.weight = weight;
+            let original = fonts.font_id(&system_font).unwrap();
+            let lighter = fonts
+                .font_id_with_weight_offset(&system_font, -50.0)
+                .unwrap();
+            let state = fonts.0.read();
+            let coordinate = |id: FontId| {
+                let native_font = state.fonts[id.0].font.native_font();
+                WeightAxis::of(&native_font).unwrap().current
+            };
+            assert!((coordinate(original) - coordinate(lighter) - 50.0).abs() < 0.01);
+
+            drop(state);
+
+            let line = fonts.layout_line(
+                "Sample",
+                px(13.),
+                &[FontRun {
+                    font_id: lighter,
+                    len: 6,
+                }],
+            );
+            assert_eq!(line.runs[0].font_id, lighter);
+        }
     }
 
     #[test]
